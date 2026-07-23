@@ -1,0 +1,1 @@
+"""BriskRun application package."""
