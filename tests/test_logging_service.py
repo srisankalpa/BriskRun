@@ -125,8 +125,15 @@ def test_logging_masks_secrets_in_file_and_console(
 def test_run_app_handles_logging_initialization_failure(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Startup should handle log directory failures without raising unhandled errors."""
+    shown_dialogs: list[tuple[object, ...]] = []
+    monkeypatch.setattr(
+        "src.main.QMessageBox.critical",
+        lambda *args: shown_dialogs.append(args),
+    )
+
     blocking_file = tmp_path / "not_a_directory"
     blocking_file.write_text("blocks mkdir", encoding="utf-8")
     settings_service = SettingsService(
