@@ -15,6 +15,8 @@ Import an existing Postman Collection, select a request, provide a CSV file, and
 
 This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
 
+> **Current Status:** Phase 1 (Project Foundation) is implemented. Features listed below describe the target v1.0 product scope; see [ROADMAP.md](ROADMAP.md) for current milestone status.
+
 # Why BriskRun?
 
 Many teams use Postman Collection Runner primarily for executing bulk API requests using CSV data. As licensing restrictions and cloud dependencies have increased, a lightweight offline alternative has become increasingly valuable.
@@ -203,6 +205,14 @@ pip install -r requirements.txt
 
 ```powershell
 python -m src.main
+```
+
+Logs are written automatically to `logs/briskrun.log` at startup.
+
+## Run tests
+
+```powershell
+pytest
 ```
 
 ---

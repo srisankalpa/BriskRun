@@ -18,6 +18,10 @@ build/
 dist/
 *.egg-info/
 
+# Runtime output and logs
+logs/
+output/
+
 # IDE and OS files
 .vscode/
 .idea/
