@@ -1,12 +1,15 @@
-"""Minimal Postman Collection v2.1 reader for local browsing and display."""
+"""Postman Collection v2.1 reader for local browsing, editing, and metadata."""
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 
 import orjson
 
 from src.models.collection_models import (
     AuthSummary,
+    CollectionVariable,
+    EventSummary,
     FolderNode,
     HttpMethod,
     KeyValuePair,
@@ -21,15 +24,27 @@ class CollectionParseError(ValueError):
     """Raised when a file cannot be parsed as a Postman Collection."""
 
 
-def parse_collection_bytes(
+@dataclass(frozen=True)
+class ParsedCollection:
+    """Structured Postman Collection v2.1 representation for UI and services."""
+
+    name: str
+    schema: str
+    description: str
+    auth: AuthSummary
+    variables: tuple[CollectionVariable, ...]
+    events: tuple[EventSummary, ...]
+    info_metadata: tuple[tuple[str, str], ...]
+    folders: tuple[FolderNode, ...]
+    requests: tuple[RequestSummary, ...]
+    request_count: int
+
+
+def parse_collection_document(
     raw_bytes: bytes,
     fallback_name: str,
-) -> tuple[str, str, tuple[FolderNode, ...], tuple[RequestSummary, ...], int]:
-    """Parse raw Postman Collection JSON bytes into display-ready structures.
-
-    Returns:
-        Tuple of ``(name, schema, folders, top_level_requests, request_count)``.
-    """
+) -> ParsedCollection:
+    """Parse raw Postman Collection v2.1 JSON bytes into a ParsedCollection."""
     try:
         data = orjson.loads(raw_bytes)
     except orjson.JSONDecodeError as error:
@@ -41,15 +56,137 @@ def parse_collection_bytes(
     info = data.get("info")
     items = data.get("item")
     if not isinstance(info, dict):
-        raise CollectionParseError("Missing or invalid Postman collection 'info' section.")
+        raise CollectionParseError(
+            "Missing or invalid Postman collection 'info' section."
+        )
     if not isinstance(items, list):
-        raise CollectionParseError("Missing or invalid Postman collection 'item' list.")
+        raise CollectionParseError(
+            "Missing or invalid Postman collection 'item' list."
+        )
 
     name = str(info.get("name") or fallback_name).strip() or fallback_name
     schema = str(info.get("schema") or "")
+    description = _extract_description(info.get("description"))
+    auth = _parse_auth(data.get("auth"))
+    variables = _parse_variables(data.get("variable"))
+    events = _parse_events(data.get("event"))
+    info_metadata = _parse_info_metadata(info)
 
     folders, requests, count = _parse_items(items, path_prefix="")
-    return name, schema, folders, requests, count
+    return ParsedCollection(
+        name=name,
+        schema=schema,
+        description=description,
+        auth=auth,
+        variables=variables,
+        events=events,
+        info_metadata=info_metadata,
+        folders=folders,
+        requests=requests,
+        request_count=count,
+    )
+
+
+def parse_collection_bytes(
+    raw_bytes: bytes,
+    fallback_name: str,
+) -> tuple[str, str, tuple[FolderNode, ...], tuple[RequestSummary, ...], int]:
+    """Parse collection bytes and return the original 5-tuple summary."""
+    parsed = parse_collection_document(raw_bytes, fallback_name=fallback_name)
+    return (
+        parsed.name,
+        parsed.schema,
+        parsed.folders,
+        parsed.requests,
+        parsed.request_count,
+    )
+
+
+def _parse_info_metadata(info: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
+    """Extract non-sensitive display metadata fields from Postman's info block."""
+    metadata: list[tuple[str, str]] = []
+    for key in ("_postman_id", "version", "_exporter_id", "schema"):
+        value = info.get(key)
+        if isinstance(value, (str, int, float)) and str(value).strip():
+            metadata.append((key, str(value)))
+    return tuple(metadata)
+
+
+def _parse_variables(raw_variables: Any) -> tuple[CollectionVariable, ...]:
+    """Convert Postman collection variable entries into CollectionVariable models."""
+    if not isinstance(raw_variables, list):
+        return ()
+
+    variables: list[CollectionVariable] = []
+    for index, entry in enumerate(raw_variables):
+        if not isinstance(entry, dict):
+            continue
+        key = "" if entry.get("key") is None else str(entry.get("key"))
+        value = "" if entry.get("value") is None else str(entry.get("value"))
+        var_type = str(entry.get("type") or "string").strip() or "string"
+        description = _extract_description(entry.get("description"))
+
+        if "disabled" in entry:
+            enabled = not bool(entry.get("disabled"))
+        elif "enabled" in entry:
+            enabled = bool(entry.get("enabled"))
+        else:
+            enabled = True
+
+        current_value: str | None = None
+        if "currentValue" in entry:
+            raw_cur = entry.get("currentValue")
+            current_value = "" if raw_cur is None else str(raw_cur)
+        elif "current_value" in entry:
+            raw_cur = entry.get("current_value")
+            current_value = "" if raw_cur is None else str(raw_cur)
+
+        variables.append(
+            CollectionVariable(
+                key=key,
+                value=value,
+                var_type=var_type,
+                description=description,
+                enabled=enabled,
+                current_value=current_value,
+                source_index=index,
+            )
+        )
+
+    return tuple(variables)
+
+
+def _parse_events(raw_events: Any) -> tuple[EventSummary, ...]:
+    """Extract read-only Postman event/script metadata without executing code."""
+    if not isinstance(raw_events, list):
+        return ()
+
+    events: list[EventSummary] = []
+    for entry in raw_events:
+        if not isinstance(entry, dict):
+            continue
+        listen = str(entry.get("listen") or "").strip()
+        if not listen:
+            continue
+        script = entry.get("script")
+        script_type = "text/javascript"
+        exec_lines: tuple[str, ...] = ()
+        if isinstance(script, dict):
+            script_type = str(script.get("type") or "text/javascript")
+            raw_exec = script.get("exec")
+            if isinstance(raw_exec, list):
+                exec_lines = tuple(str(line) for line in raw_exec)
+            elif isinstance(raw_exec, str):
+                exec_lines = tuple(raw_exec.splitlines())
+        events.append(
+            EventSummary(
+                listen=listen,
+                script_type=script_type,
+                exec_lines=exec_lines,
+                disabled=bool(entry.get("disabled", False)),
+            )
+        )
+    return tuple(events)
 
 
 def _parse_items(
@@ -74,6 +211,9 @@ def _parse_items(
                     name=folder_name or "Untitled Folder",
                     folders=sub_folders,
                     requests=sub_requests,
+                    description=_extract_description(entry.get("description")),
+                    auth=_parse_auth(entry.get("auth")),
+                    events=_parse_events(entry.get("event")),
                 )
             )
             total_count += sub_count
@@ -101,7 +241,10 @@ def _parse_request(
     headers = _parse_key_value_list(request_data.get("header"))
     auth = _parse_auth(request_data.get("auth"))
     body_mode, body_content = _parse_body(request_data.get("body"))
-    description = _extract_description(request_data.get("description"))
+    description = _extract_description(
+        request_data.get("description") or entry.get("description")
+    )
+    events = _parse_events(entry.get("event"))
 
     return RequestSummary(
         id=item_id,
@@ -114,6 +257,7 @@ def _parse_request(
         body_mode=body_mode,
         body_content=body_content,
         description=description,
+        events=events,
     )
 
 
@@ -142,7 +286,14 @@ def _parse_key_value_list(raw_items: Any) -> tuple[KeyValuePair, ...]:
         value = str(item.get("value") or "")
         description = _extract_description(item.get("description"))
         disabled = bool(item.get("disabled", False))
-        pairs.append(KeyValuePair(key=key, value=value, description=description, disabled=disabled))
+        pairs.append(
+            KeyValuePair(
+                key=key,
+                value=value,
+                description=description,
+                disabled=disabled,
+            )
+        )
     return tuple(pairs)
 
 
@@ -163,7 +314,12 @@ def _parse_auth(raw_auth: Any) -> AuthSummary:
         key = str(entry.get("key") or "")
         raw_value = entry.get("value")
         value_str = "" if raw_value is None else str(raw_value)
-        if key and (is_sensitive_key(key) or auth_type in {"bearer", "basic"}):
+        should_mask = (
+            auth_type in {"bearer", "basic", "oauth1", "oauth2", "digest", "hawk", "awsv4"}
+            or (auth_type == "apikey" and key.lower() == "value")
+            or is_sensitive_key(key)
+        )
+        if key and should_mask:
             display_value = mask_secret(value_str)
         else:
             display_value = value_str

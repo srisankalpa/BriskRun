@@ -1,4 +1,4 @@
-"""Data models for local Postman collections and CSV previews."""
+"""Data models for local Postman collections, variables, and CSV previews."""
 
 from dataclasses import dataclass, field
 from enum import Enum
@@ -41,10 +41,33 @@ class KeyValuePair:
 
 @dataclass(frozen=True)
 class AuthSummary:
-    """Display-safe authentication summary for a request."""
+    """Display-safe authentication summary for a collection, folder, or request."""
 
     auth_type: str = "inherit"
     details: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class EventSummary:
+    """Read-only summary of a Postman event/script block."""
+
+    listen: str
+    script_type: str = "text/javascript"
+    exec_lines: tuple[str, ...] = ()
+    disabled: bool = False
+
+
+@dataclass(frozen=True)
+class CollectionVariable:
+    """Editable Postman Collection v2.1 variable model."""
+
+    key: str
+    value: str = ""
+    var_type: str = "string"
+    description: str = ""
+    enabled: bool = True
+    current_value: str | None = None
+    source_index: int | None = None
 
 
 @dataclass(frozen=True)
@@ -61,6 +84,7 @@ class RequestSummary:
     body_mode: str = "none"
     body_content: str = ""
     description: str = ""
+    events: tuple[EventSummary, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -70,6 +94,9 @@ class FolderNode:
     name: str
     folders: tuple["FolderNode", ...] = ()
     requests: tuple[RequestSummary, ...] = ()
+    description: str = ""
+    auth: AuthSummary = field(default_factory=AuthSummary)
+    events: tuple[EventSummary, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -93,6 +120,11 @@ class StoredCollection:
     metadata: CollectionMetadata
     folders: tuple[FolderNode, ...] = ()
     requests: tuple[RequestSummary, ...] = ()
+    description: str = ""
+    auth: AuthSummary = field(default_factory=AuthSummary)
+    variables: tuple[CollectionVariable, ...] = ()
+    events: tuple[EventSummary, ...] = ()
+    info_metadata: tuple[tuple[str, str], ...] = ()
 
 
 class ImportStatus(str, Enum):

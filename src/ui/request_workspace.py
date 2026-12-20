@@ -23,6 +23,7 @@ from src.models.collection_models import (
     RequestSummary,
     StoredCollection,
 )
+from src.ui.collection_variables_panel import CollectionVariablesPanel
 from src.ui.theme import METHOD_COLORS
 from src.utils.secret_masker import is_sensitive_header, mask_secret
 
@@ -40,9 +41,17 @@ class RequestWorkspaceWidget(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(self._stack)
 
+        self._collection_panel = CollectionVariablesPanel(self)
+
         self._stack.addWidget(self._build_empty_state())
         self._stack.addWidget(self._build_request_view())
+        self._stack.addWidget(self._collection_panel)
         self._stack.setCurrentIndex(0)
+
+    @property
+    def collection_panel(self) -> CollectionVariablesPanel:
+        """Expose the contextual collection overview and variables panel."""
+        return self._collection_panel
 
     def _build_empty_state(self) -> QWidget:
         """Create a quiet welcome view with no permanent empty dashboards."""
@@ -185,6 +194,11 @@ class RequestWorkspaceWidget(QWidget):
     def show_empty(self) -> None:
         """Return the workspace to the calm empty state."""
         self._stack.setCurrentIndex(0)
+
+    def show_collection(self, collection: StoredCollection) -> None:
+        """Display the collection overview and variables editor."""
+        self._collection_panel.show_collection(collection)
+        self._stack.setCurrentIndex(2)
 
     def show_request(
         self,

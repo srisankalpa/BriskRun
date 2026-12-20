@@ -3,6 +3,7 @@
 from pathlib import Path
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
@@ -17,15 +18,18 @@ from PySide6.QtWidgets import (
 
 from src.models.collection_models import (
     CollectionLoadError,
+    CollectionVariable,
     CsvPreview,
     ImportStatus,
     RequestSummary,
     StoredCollection,
 )
+from src.services.collection_export_service import default_export_filename
 from src.services.collection_library_service import (
     CollectionLibraryError,
     CollectionLibraryService,
 )
+from src.services.collection_variable_validator import VariableValidationError
 from src.services.csv_preview_service import CsvPreviewService
 from src.services.settings_service import SettingsService
 from src.ui.branding import load_app_icon, load_brand_logo
@@ -103,6 +107,12 @@ class MainWindow(QMainWindow):
         self._explorer.remove_collection_requested.connect(self._on_remove_collection)
 
         self._workspace = RequestWorkspaceWidget()
+        self._workspace.collection_panel.save_requested.connect(
+            self._on_save_collection_variables
+        )
+        self._workspace.collection_panel.export_requested.connect(
+            self._on_export_collection
+        )
 
         self._splitter.addWidget(self._explorer)
         self._splitter.addWidget(self._workspace)
@@ -305,6 +315,8 @@ class MainWindow(QMainWindow):
                 self._selected_collection is not None
                 and self._selected_collection.metadata.collection_id == collection_id
             ):
+                if self._workspace.collection_panel.active_collection_id == collection_id:
+                    self._workspace.collection_panel.revert_changes()
                 self._on_selection_cleared()
             self._restore_collections()
             self.statusBar().showMessage(
@@ -359,12 +371,59 @@ class MainWindow(QMainWindow):
         self._csv_status_label.style().polish(self._csv_status_label)
         self._update_run_button_state()
 
+    def _confirm_unsaved_variable_changes(self, context_label: str) -> bool:
+        """Prompt Save Changes / Discard Changes / Cancel for dirty variables.
+
+        Returns True only when safe to continue (no unsaved edits, saved cleanly,
+        or discarded). Returns False on Cancel or if saving fails.
+        """
+        panel = self._workspace.collection_panel
+        if not panel.is_dirty:
+            return True
+
+        dialog = QMessageBox(self)
+        dialog.setIcon(QMessageBox.Icon.Question)
+        dialog.setWindowTitle("Unsaved Variable Changes")
+        dialog.setText(f"You have unsaved collection variable changes {context_label}.")
+        dialog.setInformativeText("What would you like to do?")
+        save_button = dialog.addButton(
+            "Save Changes", QMessageBox.ButtonRole.AcceptRole
+        )
+        discard_button = dialog.addButton(
+            "Discard Changes", QMessageBox.ButtonRole.DestructiveRole
+        )
+        cancel_button = dialog.addButton(
+            "Cancel", QMessageBox.ButtonRole.RejectRole
+        )
+        dialog.setDefaultButton(save_button)
+        dialog.setEscapeButton(cancel_button)
+        dialog.exec()
+
+        clicked = dialog.clickedButton()
+        if clicked is cancel_button or clicked is None:
+            return False
+        if clicked is discard_button:
+            panel.revert_changes()
+            return True
+        if clicked is save_button:
+            return panel.save_current_variables() and not panel.is_dirty
+        return False
+
     def _on_request_selected(
         self,
         request: RequestSummary,
         collection: StoredCollection | None,
     ) -> None:
         """Display the selected request in the workspace and refresh Run state."""
+        panel = self._workspace.collection_panel
+        if panel.is_dirty and panel.active_collection_id is not None:
+            previous_id = panel.active_collection_id
+            if not self._confirm_unsaved_variable_changes(
+                "before switching to another request"
+            ):
+                self._explorer.select_collection(previous_id)
+                return
+
         self._selected_request = request
         self._selected_collection = collection
         self._workspace.show_request(request, collection)
@@ -372,18 +431,117 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"{request.method.value} {request.name}")
 
     def _on_collection_selected(self, collection: StoredCollection) -> None:
-        """Track collection selection while keeping Run disabled until request pick."""
+        """Show collection overview & variables while keeping Run disabled."""
+        panel = self._workspace.collection_panel
+        if (
+            panel.is_dirty
+            and panel.active_collection_id is not None
+            and panel.active_collection_id != collection.metadata.collection_id
+        ):
+            previous_id = panel.active_collection_id
+            if not self._confirm_unsaved_variable_changes(
+                "before switching to another collection"
+            ):
+                self._explorer.select_collection(previous_id)
+                return
+            # Saving refreshes the tree back to the previous collection; re-highlight target.
+            self._explorer.select_collection(collection.metadata.collection_id)
+
         self._selected_request = None
         self._selected_collection = collection
-        self._workspace.show_empty()
+        self._workspace.show_collection(collection)
         self._update_run_button_state()
         self.statusBar().showMessage(
             f"Collection: {collection.metadata.name} "
-            f"({collection.metadata.request_count} requests)"
+            f"({collection.metadata.request_count} requests, "
+            f"{len(collection.variables)} variables)"
         )
+
+    def _on_save_collection_variables(
+        self,
+        collection_id: str,
+        variables: list[CollectionVariable],
+    ) -> None:
+        """Persist validated collection variable edits locally without touching source."""
+        try:
+            updated = self._collection_library.update_collection_variables(
+                collection_id,
+                variables,
+            )
+        except (VariableValidationError, CollectionLibraryError) as error:
+            self._workspace.collection_panel.show_save_error(str(error))
+            self.statusBar().showMessage("Could not save collection variables.")
+            return
+
+        self._selected_collection = updated
+        self._workspace.show_collection(updated)
+        self._restore_collections(select_collection_id=collection_id)
+        self.statusBar().showMessage(
+            f"Saved {len(updated.variables)} variable(s) for '{updated.metadata.name}'."
+        )
+
+    def _on_export_collection(self, collection_id: str) -> None:
+        """Export a persisted collection as Postman Collection v2.1 JSON."""
+        target = next(
+            (
+                item
+                for item in self._collections
+                if item.metadata.collection_id == collection_id
+            ),
+            None,
+        )
+        if target is None:
+            return
+
+        panel = self._workspace.collection_panel
+        if panel.active_collection_id == collection_id and panel.is_dirty:
+            if not self._confirm_unsaved_variable_changes("before exporting"):
+                return
+
+        default_name = default_export_filename(target.metadata.name)
+        output_path_str, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Postman Collection v2.1",
+            default_name,
+            "Postman Collection (*.json);;All Files (*)",
+        )
+        if not output_path_str:
+            return
+
+        output_path = Path(output_path_str)
+        try:
+            self._collection_library.export_collection(collection_id, output_path)
+        except CollectionLibraryError as error:
+            QMessageBox.warning(
+                self,
+                "Export Failed",
+                f"Could not export '{target.metadata.name}'.\n\n{error}",
+            )
+            self.statusBar().showMessage(f"Export failed: {output_path.name}")
+            return
+
+        self.statusBar().showMessage(
+            f"Exported '{target.metadata.name}' to '{output_path.name}'."
+        )
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        """Prompt before discarding unsaved collection variable edits on exit."""
+        if not self._confirm_unsaved_variable_changes("before closing BriskRun"):
+            event.ignore()
+            return
+        super().closeEvent(event)
 
     def _on_selection_cleared(self) -> None:
         """Reset workspace and Run button when nothing is selected."""
+        panel = self._workspace.collection_panel
+        if panel.is_dirty and panel.active_collection_id is not None:
+            previous_id = panel.active_collection_id
+            if not self._confirm_unsaved_variable_changes(
+                "before leaving this collection"
+            ):
+                self._explorer.select_collection(previous_id)
+                return
+
         self._selected_request = None
         self._selected_collection = None
         self._workspace.show_empty()
@@ -451,8 +609,7 @@ class MainWindow(QMainWindow):
             f"<h3>{WINDOW_TITLE} v{self._app_version}</h3>"
             "<p>An open-source, offline-first desktop API runner for executing "
             "Postman Collection v2.1 requests against CSV data.</p>"
-            "<p><b>Current milestone:</b> Phase 1.1 — UI Refinement &amp; "
-            "Local Collection Persistence</p>"
+            "<p><b>Current milestone:</b> Phase 2.1 — Collection Parsing &amp; Editing</p>"
             f"<p><b>Local collections:</b> "
             f"{self._collection_library.storage_directory}</p>",
         )

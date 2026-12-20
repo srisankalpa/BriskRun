@@ -15,7 +15,7 @@ Import an existing Postman Collection, select a request, provide a CSV file, and
 
 This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
 
-> **Current Status:** Phase 1 (Project Foundation) and Phase 1.1 (UI Refinement & Local Collection Persistence) are implemented. Imported Postman Collection v2.1 files are persisted locally under `%LOCALAPPDATA%\BriskRun\collections`. CSV-driven HTTP execution, variable replacement, and exports remain planned; see [ROADMAP.md](ROADMAP.md).
+> **Current Status:** Phase 1 (Project Foundation), Phase 1.1 (UI Refinement & Local Collection Persistence), and Phase 2.1 (Collection Parsing, Variable Editing & Export) are implemented. Imported Postman Collection v2.1 files are persisted locally under `%LOCALAPPDATA%\BriskRun\collections`, with editable collection variables and lossless Postman v2.1 export. CSV-driven HTTP execution, variable substitution, and result exports remain planned; see [ROADMAP.md](ROADMAP.md).
 
 # Why BriskRun?
 

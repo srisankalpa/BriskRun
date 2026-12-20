@@ -29,3 +29,17 @@ dialogs rather than permanent dashboards.
 Reason:
 Keeps the primary workspace focused, familiar, and uncluttered while leaving clear
 UI extension points for Phases 2 and 3.
+
+## 4. Lossless Raw JSON Patching for Collection Editing (Phase 2.1)
+Decision:
+Keep the full imported Postman Collection v2.1 JSON document as the persisted
+source of truth inside `%LOCALAPPDATA%\BriskRun\collections\<id>.json`. When
+editing collection variables or exporting, patch only the `variable` array on a
+deep copy while preserving every unrelated field (including unknown Postman keys,
+scripts/events, authentication blocks, and `protocolProfileBehavior`). Track each
+variable's original `source_index` so unknown per-variable metadata survives edits
+and renames. Never overwrite the original imported source file.
+
+Reason:
+Guarantees Postman Collection v2.1 round-trip compatibility without requiring
+BriskRun to model every optional or future Postman specification property.

@@ -1,11 +1,10 @@
 """Local persistence service for imported Postman collections."""
 
+from collections.abc import Sequence
 from datetime import datetime, timezone
 import hashlib
-import os
 from pathlib import Path
 import re
-import tempfile
 from typing import Any
 
 from loguru import logger
@@ -14,12 +13,26 @@ import orjson
 from src.models.collection_models import (
     CollectionLoadError,
     CollectionMetadata,
+    CollectionVariable,
     ImportResult,
     ImportStatus,
     StoredCollection,
 )
 from src.services.app_paths import get_collections_directory
-from src.services.collection_reader import CollectionParseError, parse_collection_bytes
+from src.services.collection_export_service import (
+    CollectionExportError,
+    apply_variables_to_document,
+    export_collection_bytes,
+)
+from src.services.collection_reader import (
+    CollectionParseError,
+    parse_collection_document,
+)
+from src.services.collection_variable_validator import (
+    VariableValidationError,
+    validate_collection_variables,
+)
+from src.utils.atomic_file import atomic_write_bytes
 
 INDEX_FILE_NAME = "index.json"
 INDEX_SCHEMA_VERSION = 1
@@ -27,7 +40,7 @@ _SLUG_INVALID_PATTERN = re.compile(r"[^a-z0-9-]+")
 
 
 class CollectionLibraryError(RuntimeError):
-    """Raised when a collection cannot be read from disk or persisted locally."""
+    """Raised when a collection cannot be read from disk, updated, or persisted."""
 
 
 def _slugify(name: str) -> str:
@@ -37,26 +50,11 @@ def _slugify(name: str) -> str:
     return cleaned[:48] or "collection"
 
 
-def _atomic_write_bytes(target_path: Path, data: bytes) -> None:
-    """Atomically write bytes to target_path using a sibling temp file."""
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Path | None = None
+def _atomic_write(target_path: Path, data: bytes) -> None:
+    """Write bytes atomically, wrapping OSError in CollectionLibraryError."""
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=target_path.parent,
-            prefix=f".{target_path.stem}-",
-            suffix=".tmp",
-            delete=False,
-        ) as temp_file:
-            tmp_path = Path(temp_file.name)
-            temp_file.write(data)
-            temp_file.flush()
-            os.fsync(temp_file.fileno())
-        os.replace(tmp_path, target_path)
+        atomic_write_bytes(target_path, data)
     except OSError as error:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
         raise CollectionLibraryError(
             f"Failed to save file '{target_path.name}': {error}"
         ) from error
@@ -95,8 +93,36 @@ def _metadata_from_dict(entry: dict[str, Any]) -> CollectionMetadata:
     )
 
 
+def _build_stored_collection(
+    metadata: CollectionMetadata,
+    raw_bytes: bytes,
+) -> StoredCollection:
+    """Parse raw Postman bytes into a StoredCollection preserving metadata."""
+    parsed = parse_collection_document(raw_bytes, fallback_name=metadata.name)
+    updated_meta = CollectionMetadata(
+        collection_id=metadata.collection_id,
+        name=parsed.name,
+        original_filename=metadata.original_filename,
+        source_path=metadata.source_path,
+        schema=parsed.schema,
+        imported_at=metadata.imported_at,
+        content_hash=metadata.content_hash,
+        request_count=parsed.request_count,
+    )
+    return StoredCollection(
+        metadata=updated_meta,
+        folders=parsed.folders,
+        requests=parsed.requests,
+        description=parsed.description,
+        auth=parsed.auth,
+        variables=parsed.variables,
+        events=parsed.events,
+        info_metadata=parsed.info_metadata,
+    )
+
+
 class CollectionLibraryService:
-    """Manage local storage, restoration, and removal of Postman collections."""
+    """Manage local storage, restoration, editing, export, and removal."""
 
     def __init__(self, storage_directory: Path | None = None) -> None:
         """Initialize the library backed by storage_directory or %LOCALAPPDATA%."""
@@ -138,7 +164,7 @@ class CollectionLibraryService:
             "collections": entries,
         }
         serialized = orjson.dumps(payload, option=orjson.OPT_INDENT_2)
-        _atomic_write_bytes(self._index_path, serialized)
+        _atomic_write(self._index_path, serialized)
 
     def _collection_file_path(self, collection_id: str) -> Path:
         """Return the local JSON file path for a stored collection ID."""
@@ -171,36 +197,14 @@ class CollectionLibraryService:
                 return collection_id
         return None
 
-    def _load_single(
-        self,
-        metadata: CollectionMetadata,
-    ) -> StoredCollection:
+    def _load_single(self, metadata: CollectionMetadata) -> StoredCollection:
         """Load and parse one persisted collection JSON file."""
         file_path = self._collection_file_path(metadata.collection_id)
         if not file_path.is_file():
             raise FileNotFoundError(
                 f"Saved file '{file_path.name}' is missing from local storage."
             )
-        raw_bytes = file_path.read_bytes()
-        name, schema, folders, requests, request_count = parse_collection_bytes(
-            raw_bytes,
-            fallback_name=metadata.name,
-        )
-        updated_meta = CollectionMetadata(
-            collection_id=metadata.collection_id,
-            name=name,
-            original_filename=metadata.original_filename,
-            source_path=metadata.source_path,
-            schema=schema,
-            imported_at=metadata.imported_at,
-            content_hash=metadata.content_hash,
-            request_count=request_count,
-        )
-        return StoredCollection(
-            metadata=updated_meta,
-            folders=folders,
-            requests=requests,
-        )
+        return _build_stored_collection(metadata, file_path.read_bytes())
 
     def import_collection(
         self,
@@ -219,10 +223,7 @@ class CollectionLibraryService:
             ) from error
 
         try:
-            name, schema, folders, requests, request_count = parse_collection_bytes(
-                raw_bytes,
-                fallback_name=source_path.stem,
-            )
+            parsed = parse_collection_document(raw_bytes, fallback_name=source_path.stem)
         except CollectionParseError as error:
             raise CollectionLibraryError(str(error)) from error
 
@@ -242,10 +243,9 @@ class CollectionLibraryService:
                 return ImportResult(
                     status=ImportStatus.DUPLICATE_SKIPPED,
                     collection=stored,
-                    message=f"'{name}' is already in your local library.",
+                    message=f"'{parsed.name}' is already in your local library.",
                 )
             except (OSError, CollectionParseError):
-                # Stored copy was missing/corrupted, so fall through and repair it.
                 logger.warning(
                     "Existing duplicate '{}' could not be read; repairing local copy.",
                     duplicate_id,
@@ -254,7 +254,7 @@ class CollectionLibraryService:
         collection_id = (
             duplicate_id
             if duplicate_id is not None
-            else self._build_collection_id(name, content_hash, existing)
+            else self._build_collection_id(parsed.name, content_hash, existing)
         )
         status = (
             ImportStatus.REPLACED
@@ -263,36 +263,123 @@ class CollectionLibraryService:
         )
         metadata = CollectionMetadata(
             collection_id=collection_id,
-            name=name,
+            name=parsed.name,
             original_filename=source_path.name,
             source_path=str(source_path),
-            schema=schema,
+            schema=parsed.schema,
             imported_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
             content_hash=content_hash,
-            request_count=request_count,
+            request_count=parsed.request_count,
         )
 
-        _atomic_write_bytes(self._collection_file_path(collection_id), raw_bytes)
+        _atomic_write(self._collection_file_path(collection_id), raw_bytes)
         existing[collection_id] = _metadata_to_dict(metadata)
         self._write_index(existing)
 
         logger.info(
             "Saved collection '{}' ({} requests) from '{}' into local library.",
-            name,
-            request_count,
+            parsed.name,
+            parsed.request_count,
             source_path.name,
         )
         stored = StoredCollection(
             metadata=metadata,
-            folders=folders,
-            requests=requests,
+            folders=parsed.folders,
+            requests=parsed.requests,
+            description=parsed.description,
+            auth=parsed.auth,
+            variables=parsed.variables,
+            events=parsed.events,
+            info_metadata=parsed.info_metadata,
         )
         action_word = "Updated" if status == ImportStatus.REPLACED else "Imported"
         return ImportResult(
             status=status,
             collection=stored,
-            message=f"{action_word} '{name}' ({request_count} requests).",
+            message=f"{action_word} '{parsed.name}' ({parsed.request_count} requests).",
         )
+
+    def update_collection_variables(
+        self,
+        collection_id: str,
+        variables: Sequence[CollectionVariable],
+    ) -> StoredCollection:
+        """Validate and atomically save collection variable edits locally."""
+        validated = validate_collection_variables(variables)
+        entries = self._read_index()
+        if collection_id not in entries:
+            raise CollectionLibraryError(
+                f"Collection '{collection_id}' was not found in the local library."
+            )
+
+        metadata = _metadata_from_dict(entries[collection_id])
+        stored_path = self._collection_file_path(collection_id)
+        try:
+            raw_document = orjson.loads(stored_path.read_bytes())
+        except (OSError, orjson.JSONDecodeError) as error:
+            raise CollectionLibraryError(
+                f"Could not read saved collection '{metadata.name}': {error}"
+            ) from error
+
+        if not isinstance(raw_document, dict):
+            raise CollectionLibraryError(
+                f"Saved collection '{metadata.name}' has an invalid structure."
+            )
+
+        updated_document = apply_variables_to_document(raw_document, validated)
+        updated_bytes = orjson.dumps(updated_document, option=orjson.OPT_INDENT_2)
+        new_hash = hashlib.sha256(updated_bytes).hexdigest()
+
+        _atomic_write(stored_path, updated_bytes)
+        updated_meta = CollectionMetadata(
+            collection_id=metadata.collection_id,
+            name=metadata.name,
+            original_filename=metadata.original_filename,
+            source_path=metadata.source_path,
+            schema=metadata.schema,
+            imported_at=metadata.imported_at,
+            content_hash=new_hash,
+            request_count=metadata.request_count,
+        )
+        entries[collection_id] = _metadata_to_dict(updated_meta)
+        self._write_index(entries)
+
+        logger.info(
+            "Updated {} variable(s) for collection '{}'.",
+            len(validated),
+            metadata.name,
+        )
+        return _build_stored_collection(updated_meta, updated_bytes)
+
+    def export_collection(self, collection_id: str, output_path: Path) -> Path:
+        """Export a persisted Postman Collection v2.1 JSON file without modifying source."""
+        entries = self._read_index()
+        if collection_id not in entries:
+            raise CollectionLibraryError(
+                f"Collection '{collection_id}' was not found in the local library."
+            )
+
+        metadata = _metadata_from_dict(entries[collection_id])
+        stored_path = self._collection_file_path(collection_id)
+        try:
+            raw_bytes = stored_path.read_bytes()
+        except OSError as error:
+            raise CollectionLibraryError(
+                f"Could not read saved collection '{metadata.name}': {error}"
+            ) from error
+
+        source_path = Path(metadata.source_path) if metadata.source_path else None
+        try:
+            export_collection_bytes(raw_bytes, output_path, source_path=source_path)
+        except CollectionExportError as error:
+            raise CollectionLibraryError(str(error)) from error
+
+        logger.info(
+            "Exported collection '{}' to '{}'.",
+            metadata.name,
+            output_path.name,
+        )
+        return output_path
 
     def load_all_collections(
         self,

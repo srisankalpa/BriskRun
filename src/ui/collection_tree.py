@@ -194,23 +194,46 @@ class CollectionExplorerPanel(QWidget):
     ) -> None:
         """Populate the tree from stored collections and preserve clean UI state."""
         self._collections = list(collections)
-        self._tree.clear()
+        self._tree.blockSignals(True)
+        try:
+            self._tree.clear()
 
-        target_item: QTreeWidgetItem | None = None
-        for collection in self._collections:
-            root_item = self._create_collection_item(collection)
-            self._tree.addTopLevelItem(root_item)
-            if select_collection_id == collection.metadata.collection_id:
-                target_item = root_item
-                root_item.setExpanded(True)
+            target_item: QTreeWidgetItem | None = None
+            for collection in self._collections:
+                root_item = self._create_collection_item(collection)
+                self._tree.addTopLevelItem(root_item)
+                if select_collection_id == collection.metadata.collection_id:
+                    target_item = root_item
+                    root_item.setExpanded(True)
 
-        self._stack.setCurrentIndex(1 if self._collections else 0)
-        self._apply_filter(self._search_input.text())
+            self._stack.setCurrentIndex(1 if self._collections else 0)
+            self._apply_filter(self._search_input.text())
 
-        if target_item is not None:
-            self._tree.setCurrentItem(target_item)
-        else:
-            self._remove_button.setEnabled(False)
+            if target_item is not None:
+                self._tree.setCurrentItem(target_item)
+                self._remove_button.setEnabled(True)
+            else:
+                self._remove_button.setEnabled(False)
+        finally:
+            self._tree.blockSignals(False)
+
+    def select_collection(self, collection_id: str) -> None:
+        """Select a collection root item without emitting selection signals."""
+        self._tree.blockSignals(True)
+        try:
+            for index in range(self._tree.topLevelItemCount()):
+                root = self._tree.topLevelItem(index)
+                if root is None:
+                    continue
+                payload = root.data(0, ROLE_PAYLOAD)
+                if (
+                    isinstance(payload, StoredCollection)
+                    and payload.metadata.collection_id == collection_id
+                ):
+                    self._tree.setCurrentItem(root)
+                    return
+        finally:
+            self._tree.blockSignals(False)
 
     def _create_collection_item(self, collection: StoredCollection) -> QTreeWidgetItem:
         """Build a collection root tree item with all nested folders and requests."""
