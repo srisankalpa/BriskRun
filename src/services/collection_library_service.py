@@ -70,6 +70,7 @@ def _metadata_to_dict(metadata: CollectionMetadata) -> dict[str, Any]:
         "schema": metadata.schema,
         "imported_at": metadata.imported_at,
         "content_hash": metadata.content_hash,
+        "original_content_hash": metadata.original_content_hash or metadata.content_hash,
         "request_count": metadata.request_count,
     }
 
@@ -90,6 +91,9 @@ def _metadata_from_dict(entry: dict[str, Any]) -> CollectionMetadata:
         imported_at=str(entry.get("imported_at") or ""),
         content_hash=entry["content_hash"],
         request_count=int(entry.get("request_count") or 0),
+        original_content_hash=str(
+            entry.get("original_content_hash") or entry["content_hash"]
+        ),
     )
 
 
@@ -108,6 +112,7 @@ def _build_stored_collection(
         imported_at=metadata.imported_at,
         content_hash=metadata.content_hash,
         request_count=parsed.request_count,
+        original_content_hash=metadata.original_content_hash or metadata.content_hash,
     )
     return StoredCollection(
         metadata=updated_meta,
@@ -167,8 +172,20 @@ class CollectionLibraryService:
         _atomic_write(self._index_path, serialized)
 
     def _collection_file_path(self, collection_id: str) -> Path:
-        """Return the local JSON file path for a stored collection ID."""
+        """Return the local working-copy JSON file path for a stored collection ID."""
         return self._storage_dir / f"{collection_id}.json"
+
+    def working_collection_path(self, collection_id: str) -> Path:
+        """Return the editable working-copy path for a collection."""
+        return self._collection_file_path(collection_id)
+
+    def original_collection_path(self, collection_id: str) -> Path:
+        """Return the immutable original baseline path for a collection."""
+        return self._storage_dir / f"{collection_id}.original.json"
+
+    def has_original_copy(self, collection_id: str) -> bool:
+        """Return True when an immutable original baseline copy exists."""
+        return self.original_collection_path(collection_id).is_file()
 
     def _build_collection_id(
         self,
@@ -270,8 +287,11 @@ class CollectionLibraryService:
             imported_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
             content_hash=content_hash,
             request_count=parsed.request_count,
+            original_content_hash=content_hash,
         )
 
+        # Persist immutable original baseline and editable working copy separately.
+        _atomic_write(self.original_collection_path(collection_id), raw_bytes)
         _atomic_write(self._collection_file_path(collection_id), raw_bytes)
         existing[collection_id] = _metadata_to_dict(metadata)
         self._write_index(existing)
@@ -340,6 +360,7 @@ class CollectionLibraryService:
             imported_at=metadata.imported_at,
             content_hash=new_hash,
             request_count=metadata.request_count,
+            original_content_hash=metadata.original_content_hash or metadata.content_hash,
         )
         entries[collection_id] = _metadata_to_dict(updated_meta)
         self._write_index(entries)
@@ -446,5 +467,6 @@ class CollectionLibraryService:
         self._write_index(entries)
 
         self._collection_file_path(collection_id).unlink(missing_ok=True)
+        self.original_collection_path(collection_id).unlink(missing_ok=True)
         logger.info("Removed collection '{}' from local library.", removed_name)
         return True

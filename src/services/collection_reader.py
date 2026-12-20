@@ -15,7 +15,7 @@ from src.models.collection_models import (
     KeyValuePair,
     RequestSummary,
 )
-from src.utils.secret_masker import is_sensitive_key, mask_secret
+from src.services.auth_resolver import parse_auth_config
 
 POSTMAN_V21_SCHEMA_MARKER = "v2.1"
 
@@ -299,34 +299,10 @@ def _parse_key_value_list(raw_items: Any) -> tuple[KeyValuePair, ...]:
 
 def _parse_auth(raw_auth: Any) -> AuthSummary:
     """Summarize Postman auth configuration with sensitive values masked."""
-    if not isinstance(raw_auth, dict):
+    config, _warnings = parse_auth_config(raw_auth)
+    if config is None:
         return AuthSummary(auth_type="inherit")
-
-    auth_type = str(raw_auth.get("type") or "noauth").strip().lower()
-    raw_entries = raw_auth.get(auth_type)
-    if not isinstance(raw_entries, list):
-        return AuthSummary(auth_type=auth_type)
-
-    details: list[tuple[str, str]] = []
-    for entry in raw_entries:
-        if not isinstance(entry, dict):
-            continue
-        key = str(entry.get("key") or "")
-        raw_value = entry.get("value")
-        value_str = "" if raw_value is None else str(raw_value)
-        should_mask = (
-            auth_type in {"bearer", "basic", "oauth1", "oauth2", "digest", "hawk", "awsv4"}
-            or (auth_type == "apikey" and key.lower() == "value")
-            or is_sensitive_key(key)
-        )
-        if key and should_mask:
-            display_value = mask_secret(value_str)
-        else:
-            display_value = value_str
-        if key:
-            details.append((key, display_value))
-
-    return AuthSummary(auth_type=auth_type, details=tuple(details))
+    return config.to_safe_summary()
 
 
 def _parse_body(raw_body: Any) -> tuple[str, str]:

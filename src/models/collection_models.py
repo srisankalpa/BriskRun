@@ -111,6 +111,7 @@ class CollectionMetadata:
     imported_at: str
     content_hash: str
     request_count: int
+    original_content_hash: str = ""
 
 
 @dataclass(frozen=True)

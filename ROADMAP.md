@@ -30,14 +30,21 @@
 
 ### 2.2 — Authentication, Tokens & Request Configuration
 
+#### 2.2.1 — Authentication Model & Inheritance
+- ✅ Two-copy local collection baseline (`<id>.original.json` immutable baseline + `<id>.json` editable working copy; no third override layer)
+- ✅ Typed lossless authentication models (`AuthType`, `ApiKeyLocation`, `AuthSource`, `AuthParameter`, `AuthConfig`, `ResolvedAuth`)
+- ✅ Postman Collection v2.1 authentication inheritance resolver (`request → nearest parent folder → outer folder → collection → none`, explicit `noauth` override)
+- ✅ Support for No Auth, Bearer Token, Basic Auth, and API Key (Header / Query Parameter) while preserving unknown/unsupported properties (OAuth excluded)
+- ✅ Secret masking in `to_safe_summary()`, `repr()`, and non-sensitive warnings
+
+#### 2.2.2+ — Editing UI & Overrides (Pending)
 - ⬜ Allow users to view and edit authentication configurations
 - ⬜ Allow users to manually enter, modify, and replace authentication tokens
 - ⬜ Support Bearer tokens, Basic authentication, API keys, and supported Postman authentication configurations
 - ⬜ Allow editing of request headers, query parameters, URL parameters, and request bodies
 - ⬜ Support collection-level and request-level configuration
-- ⬜ Respect Postman authentication inheritance and request overrides
-- ⬜ Allow temporary execution-level overrides without modifying the saved collection
-- ⬜ Allow users to save approved configuration changes back to their local collection
+- ⬜ Restore Original functionality using the immutable baseline copy
+- ⬜ Allow users to save approved configuration changes back to their local working collection
 - ⬜ Mask sensitive values in the UI where appropriate and never expose credentials in logs or reports
 
 ### 2.3 — CSV Configuration & Variable Validation
