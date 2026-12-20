@@ -107,6 +107,7 @@ class CollectionExplorerPanel(QWidget):
     """Sidebar widget showing locally stored collections, folders, and requests."""
 
     request_selected = Signal(object, object)
+    folder_selected = Signal(object, object)
     collection_selected = Signal(object)
     selection_cleared = Signal()
     remove_collection_requested = Signal(str)
@@ -219,6 +220,24 @@ class CollectionExplorerPanel(QWidget):
 
     def select_collection(self, collection_id: str) -> None:
         """Select a collection root item without emitting selection signals."""
+        self._select_matching_item(collection_id, kind=KIND_COLLECTION, target_id="")
+
+    def select_folder(self, collection_id: str, folder_id: str) -> None:
+        """Select a nested folder item without emitting selection signals."""
+        self._select_matching_item(collection_id, kind=KIND_FOLDER, target_id=folder_id)
+
+    def select_request(self, collection_id: str, request_id: str) -> None:
+        """Select a request item without emitting selection signals."""
+        self._select_matching_item(collection_id, kind=KIND_REQUEST, target_id=request_id)
+
+    def _select_matching_item(
+        self,
+        collection_id: str,
+        *,
+        kind: str,
+        target_id: str,
+    ) -> None:
+        """Locate and highlight an item inside collection_id with signals blocked."""
         self._tree.blockSignals(True)
         try:
             for index in range(self._tree.topLevelItemCount()):
@@ -227,13 +246,49 @@ class CollectionExplorerPanel(QWidget):
                     continue
                 payload = root.data(0, ROLE_PAYLOAD)
                 if (
-                    isinstance(payload, StoredCollection)
-                    and payload.metadata.collection_id == collection_id
+                    not isinstance(payload, StoredCollection)
+                    or payload.metadata.collection_id != collection_id
                 ):
+                    continue
+                if kind == KIND_COLLECTION:
                     self._tree.setCurrentItem(root)
+                    self._remove_button.setEnabled(True)
+                    return
+                match = self._find_descendant(root, kind, target_id)
+                if match is not None:
+                    self._expand_ancestors(match)
+                    self._tree.setCurrentItem(match)
+                    self._remove_button.setEnabled(True)
                     return
         finally:
             self._tree.blockSignals(False)
+
+    def _find_descendant(
+        self,
+        item: QTreeWidgetItem,
+        target_kind: str,
+        target_id: str,
+    ) -> QTreeWidgetItem | None:
+        """Recursively find a folder or request item by positional ID."""
+        for idx in range(item.childCount()):
+            child = item.child(idx)
+            if child is None:
+                continue
+            kind = child.data(0, ROLE_ITEM_KIND)
+            payload = child.data(0, ROLE_PAYLOAD)
+            if kind == target_kind and hasattr(payload, "id") and payload.id == target_id:
+                return child
+            nested = self._find_descendant(child, target_kind, target_id)
+            if nested is not None:
+                return nested
+        return None
+
+    def _expand_ancestors(self, item: QTreeWidgetItem) -> None:
+        """Ensure every parent folder of item is expanded."""
+        parent = item.parent()
+        while parent is not None:
+            parent.setExpanded(True)
+            parent = parent.parent()
 
     def _create_collection_item(self, collection: StoredCollection) -> QTreeWidgetItem:
         """Build a collection root tree item with all nested folders and requests."""
@@ -337,6 +392,8 @@ class CollectionExplorerPanel(QWidget):
 
         if kind == KIND_REQUEST and isinstance(payload, RequestSummary):
             self.request_selected.emit(payload, owning_collection)
+        elif kind == KIND_FOLDER and isinstance(payload, FolderNode):
+            self.folder_selected.emit(payload, owning_collection)
         elif kind == KIND_COLLECTION and isinstance(payload, StoredCollection):
             self.collection_selected.emit(payload)
         else:

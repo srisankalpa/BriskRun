@@ -97,6 +97,7 @@ class FolderNode:
     description: str = ""
     auth: AuthSummary = field(default_factory=AuthSummary)
     events: tuple[EventSummary, ...] = ()
+    id: str = ""
 
 
 @dataclass(frozen=True)

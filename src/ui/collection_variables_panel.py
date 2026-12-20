@@ -19,11 +19,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.models.auth_models import AuthConfig, AuthSource, ResolvedAuth
 from src.models.collection_models import CollectionVariable, StoredCollection
 from src.services.collection_variable_validator import (
     VariableValidationError,
     validate_collection_variables,
 )
+from src.ui.auth_editor_widget import AuthEditorWidget
 from src.utils.secret_masker import is_sensitive_key
 
 ROLE_VAR_META = Qt.ItemDataRole.UserRole + 1
@@ -95,6 +97,7 @@ class CollectionVariablesPanel(QWidget):
     """Display collection overview and editable Postman v2.1 collection variables."""
 
     save_requested = Signal(str, list)
+    auth_save_requested = Signal(str, object)
     export_requested = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -111,6 +114,16 @@ class CollectionVariablesPanel(QWidget):
     def is_dirty(self) -> bool:
         """Return True when the variables table has unsaved edits."""
         return self._is_dirty
+
+    @property
+    def is_auth_dirty(self) -> bool:
+        """Return True when collection-level auth has unsaved edits."""
+        return self._auth_editor.is_dirty
+
+    @property
+    def auth_editor(self) -> AuthEditorWidget:
+        """Expose the collection-level authentication editor."""
+        return self._auth_editor
 
     @property
     def active_collection_id(self) -> str | None:
@@ -149,8 +162,16 @@ class CollectionVariablesPanel(QWidget):
         header_row.addWidget(self._export_button)
         layout.addLayout(header_row)
 
+        self._auth_editor = AuthEditorWidget(
+            scope=AuthSource.COLLECTION,
+            allow_inherit=False,
+            parent=self,
+        )
+        self._auth_editor.save_requested.connect(self._on_auth_save_requested)
+
         self._tabs = QTabWidget()
         self._tabs.addTab(self._build_variables_tab(), "Variables")
+        self._tabs.addTab(self._auth_editor, "Auth")
         self._tabs.addTab(self._build_overview_tab(), "Overview")
         layout.addWidget(self._tabs, stretch=1)
 
@@ -270,8 +291,13 @@ class CollectionVariablesPanel(QWidget):
         layout.addStretch()
         return widget
 
-    def show_collection(self, collection: StoredCollection) -> None:
-        """Load collection metadata and variables into the editor."""
+    def show_collection(
+        self,
+        collection: StoredCollection,
+        direct_auth: AuthConfig | None = None,
+        resolved_auth: ResolvedAuth | None = None,
+    ) -> None:
+        """Load collection metadata, variables, and optional auth context."""
         self._collection = collection
         self._saved_snapshot = tuple(collection.variables)
 
@@ -293,11 +319,23 @@ class CollectionVariablesPanel(QWidget):
         else:
             self._events_label.setText("None")
 
+        if resolved_auth is not None:
+            self._auth_editor.load_context(direct_auth, resolved_auth)
+
         self._toggle_secrets_button.setChecked(False)
         self._populate_table(self._saved_snapshot)
         self._clear_error()
         self._set_dirty(False)
         self._update_tab_label()
+
+    def _on_auth_save_requested(self, auth_config: object) -> None:
+        """Forward collection-level auth save request with active collection ID."""
+        if self._collection is None:
+            return
+        self.auth_save_requested.emit(
+            self._collection.metadata.collection_id,
+            auth_config,
+        )
 
     def _populate_table(self, variables: tuple[CollectionVariable, ...]) -> None:
         """Populate table rows from CollectionVariable models without marking dirty."""
@@ -435,6 +473,10 @@ class CollectionVariablesPanel(QWidget):
     def show_save_error(self, message: str) -> None:
         """Display a persistence failure message inline."""
         self._show_error(message)
+
+    def update_auth_summary(self, auth_type: str) -> None:
+        """Refresh the Overview tab's auth type label without touching Variables."""
+        self._auth_label.setText(auth_type)
 
     def _on_save_clicked(self) -> None:
         """Validate and trigger saving the edited collection variables."""

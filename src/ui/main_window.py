@@ -16,10 +16,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.models.auth_models import AuthConfig, AuthSource
 from src.models.collection_models import (
     CollectionLoadError,
     CollectionVariable,
     CsvPreview,
+    FolderNode,
     ImportStatus,
     RequestSummary,
     StoredCollection,
@@ -74,6 +76,7 @@ class MainWindow(QMainWindow):
 
         self._collections: list[StoredCollection] = []
         self._selected_request: RequestSummary | None = None
+        self._selected_folder: FolderNode | None = None
         self._selected_collection: StoredCollection | None = None
         self._csv_preview: CsvPreview | None = None
 
@@ -102,6 +105,7 @@ class MainWindow(QMainWindow):
         self._splitter = QSplitter(Qt.Orientation.Horizontal)
         self._explorer = CollectionExplorerPanel()
         self._explorer.request_selected.connect(self._on_request_selected)
+        self._explorer.folder_selected.connect(self._on_folder_selected)
         self._explorer.collection_selected.connect(self._on_collection_selected)
         self._explorer.selection_cleared.connect(self._on_selection_cleared)
         self._explorer.remove_collection_requested.connect(self._on_remove_collection)
@@ -110,8 +114,17 @@ class MainWindow(QMainWindow):
         self._workspace.collection_panel.save_requested.connect(
             self._on_save_collection_variables
         )
+        self._workspace.collection_panel.auth_save_requested.connect(
+            self._on_save_collection_auth
+        )
         self._workspace.collection_panel.export_requested.connect(
             self._on_export_collection
+        )
+        self._workspace.folder_auth_editor.save_requested.connect(
+            self._on_save_folder_auth
+        )
+        self._workspace.request_auth_editor.save_requested.connect(
+            self._on_save_request_auth
         )
 
         self._splitter.addWidget(self._explorer)
@@ -317,6 +330,9 @@ class MainWindow(QMainWindow):
             ):
                 if self._workspace.collection_panel.active_collection_id == collection_id:
                     self._workspace.collection_panel.revert_changes()
+                    self._workspace.collection_panel.auth_editor.revert_changes()
+                self._workspace.folder_auth_editor.revert_changes()
+                self._workspace.request_auth_editor.revert_changes()
                 self._on_selection_cleared()
             self._restore_collections()
             self.statusBar().showMessage(
@@ -371,20 +387,46 @@ class MainWindow(QMainWindow):
         self._csv_status_label.style().polish(self._csv_status_label)
         self._update_run_button_state()
 
+    def _restore_current_tree_selection(self) -> None:
+        """Re-highlight the active request, folder, or collection without signals."""
+        if self._selected_collection is None:
+            return
+        col_id = self._selected_collection.metadata.collection_id
+        if self._selected_request is not None:
+            self._explorer.select_request(col_id, self._selected_request.id)
+        elif self._selected_folder is not None and self._selected_folder.id:
+            self._explorer.select_folder(col_id, self._selected_folder.id)
+        else:
+            self._explorer.select_collection(col_id)
+
+    def _dirty_editor_info(self) -> tuple[str, object] | None:
+        """Return (label, editor) for the first dirty editor, or None."""
+        panel = self._workspace.collection_panel
+        if panel.is_dirty:
+            return "collection variable changes", panel
+        if panel.is_auth_dirty:
+            return "collection authentication changes", panel.auth_editor
+        if self._workspace.folder_auth_editor.is_dirty:
+            return "folder authentication changes", self._workspace.folder_auth_editor
+        if self._workspace.request_auth_editor.is_dirty:
+            return "request authentication changes", self._workspace.request_auth_editor
+        return None
+
     def _confirm_unsaved_variable_changes(self, context_label: str) -> bool:
-        """Prompt Save Changes / Discard Changes / Cancel for dirty variables.
+        """Prompt Save Changes / Discard Changes / Cancel for any dirty editor.
 
         Returns True only when safe to continue (no unsaved edits, saved cleanly,
         or discarded). Returns False on Cancel or if saving fails.
         """
-        panel = self._workspace.collection_panel
-        if not panel.is_dirty:
+        dirty = self._dirty_editor_info()
+        if dirty is None:
             return True
+        change_label, editor = dirty
 
         dialog = QMessageBox(self)
         dialog.setIcon(QMessageBox.Icon.Question)
-        dialog.setWindowTitle("Unsaved Variable Changes")
-        dialog.setText(f"You have unsaved collection variable changes {context_label}.")
+        dialog.setWindowTitle("Unsaved Changes")
+        dialog.setText(f"You have unsaved {change_label} {context_label}.")
         dialog.setInformativeText("What would you like to do?")
         save_button = dialog.addButton(
             "Save Changes", QMessageBox.ButtonRole.AcceptRole
@@ -403,53 +445,135 @@ class MainWindow(QMainWindow):
         if clicked is cancel_button or clicked is None:
             return False
         if clicked is discard_button:
-            panel.revert_changes()
+            editor.revert_changes()  # type: ignore[attr-defined]
             return True
         if clicked is save_button:
-            return panel.save_current_variables() and not panel.is_dirty
+            if hasattr(editor, "save_current_variables"):
+                return bool(editor.save_current_variables()) and not editor.is_dirty  # type: ignore[attr-defined]
+            return bool(editor.save_current_auth()) and not editor.is_dirty  # type: ignore[attr-defined]
         return False
+
+    def _load_auth_context_safe(
+        self,
+        collection_id: str,
+        scope: AuthSource,
+        target_id: str = "",
+    ) -> tuple[AuthConfig | None, object | None]:
+        """Load direct and effective auth context from the library service."""
+        try:
+            return self._collection_library.load_auth_context(
+                collection_id,
+                scope,
+                target_id=target_id,
+            )
+        except CollectionLibraryError as error:
+            self.statusBar().showMessage(f"Could not load authentication: {error}")
+            return None, None
 
     def _on_request_selected(
         self,
         request: RequestSummary,
         collection: StoredCollection | None,
     ) -> None:
-        """Display the selected request in the workspace and refresh Run state."""
-        panel = self._workspace.collection_panel
-        if panel.is_dirty and panel.active_collection_id is not None:
-            previous_id = panel.active_collection_id
-            if not self._confirm_unsaved_variable_changes(
+        """Display the selected request with resolved auth context."""
+        if (
+            self._dirty_editor_info() is not None
+            and not self._confirm_unsaved_variable_changes(
                 "before switching to another request"
-            ):
-                self._explorer.select_collection(previous_id)
-                return
+            )
+        ):
+            self._restore_current_tree_selection()
+            return
 
         self._selected_request = request
+        self._selected_folder = None
         self._selected_collection = collection
-        self._workspace.show_request(request, collection)
+        direct_auth = None
+        resolved_auth = None
+        if collection is not None:
+            direct_auth, resolved_auth = self._load_auth_context_safe(
+                collection.metadata.collection_id,
+                AuthSource.REQUEST,
+                target_id=request.id,
+            )
+        self._workspace.show_request(
+            request,
+            collection,
+            direct_auth=direct_auth,
+            resolved_auth=resolved_auth,  # type: ignore[arg-type]
+        )
+        self._explorer.select_request(collection.metadata.collection_id, request.id) if collection else None
         self._update_run_button_state()
         self.statusBar().showMessage(f"{request.method.value} {request.name}")
 
-    def _on_collection_selected(self, collection: StoredCollection) -> None:
-        """Show collection overview & variables while keeping Run disabled."""
-        panel = self._workspace.collection_panel
+    def _on_folder_selected(
+        self,
+        folder: FolderNode,
+        collection: StoredCollection | None,
+    ) -> None:
+        """Display folder authentication editing view while keeping Run disabled."""
         if (
-            panel.is_dirty
-            and panel.active_collection_id is not None
-            and panel.active_collection_id != collection.metadata.collection_id
+            self._dirty_editor_info() is not None
+            and not self._confirm_unsaved_variable_changes(
+                "before switching to another folder"
+            )
         ):
-            previous_id = panel.active_collection_id
-            if not self._confirm_unsaved_variable_changes(
-                "before switching to another collection"
-            ):
-                self._explorer.select_collection(previous_id)
-                return
-            # Saving refreshes the tree back to the previous collection; re-highlight target.
-            self._explorer.select_collection(collection.metadata.collection_id)
+            self._restore_current_tree_selection()
+            return
 
         self._selected_request = None
+        self._selected_folder = folder
         self._selected_collection = collection
-        self._workspace.show_collection(collection)
+        direct_auth = None
+        resolved_auth = None
+        if collection is not None and folder.id:
+            direct_auth, resolved_auth = self._load_auth_context_safe(
+                collection.metadata.collection_id,
+                AuthSource.FOLDER,
+                target_id=folder.id,
+            )
+        self._workspace.show_folder(
+            folder,
+            collection,
+            direct_auth=direct_auth,
+            resolved_auth=resolved_auth,  # type: ignore[arg-type]
+        )
+        if collection is not None and folder.id:
+            self._explorer.select_folder(collection.metadata.collection_id, folder.id)
+        self._update_run_button_state()
+        self.statusBar().showMessage(f"Folder: {folder.name}")
+
+    def _on_collection_selected(self, collection: StoredCollection) -> None:
+        """Show collection overview, variables, and auth while keeping Run disabled."""
+        panel = self._workspace.collection_panel
+        is_same_collection = (
+            panel.active_collection_id == collection.metadata.collection_id
+            and self._selected_request is None
+            and self._selected_folder is None
+        )
+        if (
+            not is_same_collection
+            and self._dirty_editor_info() is not None
+            and not self._confirm_unsaved_variable_changes(
+                "before switching to another collection"
+            )
+        ):
+            self._restore_current_tree_selection()
+            return
+
+        self._selected_request = None
+        self._selected_folder = None
+        self._selected_collection = collection
+        direct_auth, resolved_auth = self._load_auth_context_safe(
+            collection.metadata.collection_id,
+            AuthSource.COLLECTION,
+        )
+        self._workspace.show_collection(
+            collection,
+            direct_auth=direct_auth,
+            resolved_auth=resolved_auth,  # type: ignore[arg-type]
+        )
+        self._explorer.select_collection(collection.metadata.collection_id)
         self._update_run_button_state()
         self.statusBar().showMessage(
             f"Collection: {collection.metadata.name} "
@@ -473,11 +597,102 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Could not save collection variables.")
             return
 
+        direct_auth, resolved_auth = self._load_auth_context_safe(
+            collection_id,
+            AuthSource.COLLECTION,
+        )
         self._selected_collection = updated
-        self._workspace.show_collection(updated)
+        self._workspace.show_collection(
+            updated,
+            direct_auth=direct_auth,
+            resolved_auth=resolved_auth,  # type: ignore[arg-type]
+        )
         self._restore_collections(select_collection_id=collection_id)
         self.statusBar().showMessage(
             f"Saved {len(updated.variables)} variable(s) for '{updated.metadata.name}'."
+        )
+
+    def _on_save_collection_auth(
+        self,
+        collection_id: str,
+        auth_config: object,
+    ) -> None:
+        """Persist collection-level auth on the working collection only."""
+        self._save_auth_edit(
+            collection_id=collection_id,
+            scope=AuthSource.COLLECTION,
+            target_id="",
+            auth_config=auth_config if isinstance(auth_config, AuthConfig) else None,
+        )
+
+    def _on_save_folder_auth(self, auth_config: object) -> None:
+        """Persist folder-level auth on the working collection only."""
+        if self._selected_collection is None or self._selected_folder is None:
+            return
+        self._save_auth_edit(
+            collection_id=self._selected_collection.metadata.collection_id,
+            scope=AuthSource.FOLDER,
+            target_id=self._selected_folder.id,
+            auth_config=auth_config if isinstance(auth_config, AuthConfig) else None,
+        )
+
+    def _on_save_request_auth(self, auth_config: object) -> None:
+        """Persist request-level auth on the working collection only."""
+        if self._selected_collection is None or self._selected_request is None:
+            return
+        self._save_auth_edit(
+            collection_id=self._selected_collection.metadata.collection_id,
+            scope=AuthSource.REQUEST,
+            target_id=self._selected_request.id,
+            auth_config=auth_config if isinstance(auth_config, AuthConfig) else None,
+        )
+
+    def _save_auth_edit(
+        self,
+        *,
+        collection_id: str,
+        scope: AuthSource,
+        target_id: str,
+        auth_config: AuthConfig | None,
+    ) -> None:
+        """Save auth edits atomically and refresh effective auth in the active editor."""
+        editor_map = {
+            AuthSource.COLLECTION: self._workspace.collection_panel.auth_editor,
+            AuthSource.FOLDER: self._workspace.folder_auth_editor,
+            AuthSource.REQUEST: self._workspace.request_auth_editor,
+        }
+        editor = editor_map[scope]
+        try:
+            updated = self._collection_library.update_auth(
+                collection_id,
+                scope,
+                auth_config,
+                target_id=target_id,
+            )
+        except CollectionLibraryError as error:
+            editor.show_save_error(str(error))
+            self.statusBar().showMessage("Could not save authentication settings.")
+            return
+
+        direct_auth, resolved_auth = self._load_auth_context_safe(
+            collection_id,
+            scope,
+            target_id=target_id,
+        )
+        self._selected_collection = updated
+        if resolved_auth is not None:
+            editor.load_context(direct_auth, resolved_auth)  # type: ignore[arg-type]
+        if scope == AuthSource.COLLECTION:
+            self._workspace.collection_panel.update_auth_summary(updated.auth.auth_type)
+        self._restore_collections(select_collection_id=collection_id)
+        if scope == AuthSource.FOLDER and target_id:
+            self._explorer.select_folder(collection_id, target_id)
+        elif scope == AuthSource.REQUEST and target_id:
+            self._explorer.select_request(collection_id, target_id)
+
+        auth_type_label = "inherit" if auth_config is None else auth_config.raw_type
+        self.statusBar().showMessage(
+            f"Saved {scope.value} authentication ({auth_type_label})."
         )
 
     def _on_export_collection(self, collection_id: str) -> None:
@@ -493,10 +708,13 @@ class MainWindow(QMainWindow):
         if target is None:
             return
 
-        panel = self._workspace.collection_panel
-        if panel.active_collection_id == collection_id and panel.is_dirty:
-            if not self._confirm_unsaved_variable_changes("before exporting"):
-                return
+        if (
+            self._selected_collection is not None
+            and self._selected_collection.metadata.collection_id == collection_id
+            and self._dirty_editor_info() is not None
+            and not self._confirm_unsaved_variable_changes("before exporting")
+        ):
+            return
 
         default_name = default_export_filename(target.metadata.name)
         output_path_str, _ = QFileDialog.getSaveFileName(
@@ -525,7 +743,7 @@ class MainWindow(QMainWindow):
         )
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        """Prompt before discarding unsaved collection variable edits on exit."""
+        """Prompt before discarding unsaved collection/auth edits on exit."""
         if not self._confirm_unsaved_variable_changes("before closing BriskRun"):
             event.ignore()
             return
@@ -533,16 +751,17 @@ class MainWindow(QMainWindow):
 
     def _on_selection_cleared(self) -> None:
         """Reset workspace and Run button when nothing is selected."""
-        panel = self._workspace.collection_panel
-        if panel.is_dirty and panel.active_collection_id is not None:
-            previous_id = panel.active_collection_id
-            if not self._confirm_unsaved_variable_changes(
-                "before leaving this collection"
-            ):
-                self._explorer.select_collection(previous_id)
-                return
+        if (
+            self._dirty_editor_info() is not None
+            and not self._confirm_unsaved_variable_changes(
+                "before leaving this item"
+            )
+        ):
+            self._restore_current_tree_selection()
+            return
 
         self._selected_request = None
+        self._selected_folder = None
         self._selected_collection = None
         self._workspace.show_empty()
         self._update_run_button_state()
@@ -609,7 +828,7 @@ class MainWindow(QMainWindow):
             f"<h3>{WINDOW_TITLE} v{self._app_version}</h3>"
             "<p>An open-source, offline-first desktop API runner for executing "
             "Postman Collection v2.1 requests against CSV data.</p>"
-            "<p><b>Current milestone:</b> Phase 2.1 — Collection Parsing &amp; Editing</p>"
+            "<p><b>Current milestone:</b> Phase 2.2.2 — Authentication Editing UI</p>"
             f"<p><b>Local collections:</b> "
             f"{self._collection_library.storage_directory}</p>",
         )

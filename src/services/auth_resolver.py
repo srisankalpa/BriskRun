@@ -5,6 +5,7 @@ import copy
 from typing import Any
 
 from src.models.auth_models import (
+    ApiKeyLocation,
     AuthConfig,
     AuthParameter,
     AuthSource,
@@ -205,3 +206,137 @@ def _parse_request_id(request_id: str) -> list[int]:
         return [int(part) for part in parts]
     except ValueError as error:
         raise LookupError(f"Invalid request ID format: '{request_id}'.") from error
+
+
+def build_auth_config(
+    auth_type: AuthType,
+    *,
+    bearer_token: str = "",
+    basic_username: str = "",
+    basic_password: str = "",
+    api_key_name: str = "",
+    api_key_value: str = "",
+    api_key_location: ApiKeyLocation = ApiKeyLocation.HEADER,
+) -> AuthConfig | None:
+    """Build a Postman v2.1-compatible AuthConfig for supported editing types.
+
+    Returns ``None`` for ``AuthType.INHERIT`` so callers remove the level's
+    ``auth`` block and defer to parent inheritance.
+    """
+    if auth_type == AuthType.INHERIT:
+        return None
+    if auth_type == AuthType.NO_AUTH:
+        return AuthConfig(auth_type=AuthType.NO_AUTH, raw_type="noauth")
+    if auth_type == AuthType.BEARER:
+        return AuthConfig(
+            auth_type=AuthType.BEARER,
+            raw_type="bearer",
+            parameters=(AuthParameter(key="token", value=bearer_token, param_type="string"),),
+            has_block=True,
+        )
+    if auth_type == AuthType.BASIC:
+        return AuthConfig(
+            auth_type=AuthType.BASIC,
+            raw_type="basic",
+            parameters=(
+                AuthParameter(key="username", value=basic_username, param_type="string"),
+                AuthParameter(key="password", value=basic_password, param_type="string"),
+            ),
+            has_block=True,
+        )
+    if auth_type == AuthType.API_KEY:
+        return AuthConfig(
+            auth_type=AuthType.API_KEY,
+            raw_type="apikey",
+            parameters=(
+                AuthParameter(key="key", value=api_key_name, param_type="string"),
+                AuthParameter(key="value", value=api_key_value, param_type="string"),
+                AuthParameter(key="in", value=api_key_location.value, param_type="string"),
+            ),
+            has_block=True,
+        )
+    raise ValueError(f"Unsupported auth type for editing: '{auth_type.value}'.")
+
+
+def get_collection_auth_context(
+    document: Mapping[str, Any],
+) -> tuple[AuthConfig | None, ResolvedAuth]:
+    """Return direct and effective authentication for a collection root."""
+    info = document.get("info")
+    collection_name = str(info.get("name") or "") if isinstance(info, Mapping) else ""
+    direct, _warnings = parse_auth_config(document.get("auth"))
+    resolved = resolve_auth(
+        collection_auth=document.get("auth"),
+        collection_name=collection_name,
+    )
+    return direct, resolved
+
+
+def get_folder_auth_context(
+    document: Mapping[str, Any],
+    folder_id: str,
+) -> tuple[AuthConfig | None, ResolvedAuth]:
+    """Return direct and effective authentication for a nested folder ID."""
+    if not isinstance(document, Mapping):
+        raise ValueError("Collection document must be a JSON object.")
+
+    indices = _parse_request_id(folder_id)
+    items = document.get("item")
+    if not isinstance(items, list):
+        raise LookupError(f"Folder '{folder_id}' could not be located.")
+
+    info = document.get("info")
+    collection_name = str(info.get("name") or "") if isinstance(info, Mapping) else ""
+    parent_folders: list[tuple[str, Any]] = []
+    current_items: list[Any] = items
+
+    for depth, idx in enumerate(indices):
+        if idx < 0 or idx >= len(current_items):
+            raise LookupError(f"Folder '{folder_id}' was not found in collection.")
+        entry = current_items[idx]
+        if not isinstance(entry, Mapping):
+            raise LookupError(f"Item at '{folder_id}' is not a valid object.")
+        nested = entry.get("item")
+        if not isinstance(nested, list):
+            raise LookupError(f"Item '{folder_id}' is not a folder.")
+        folder_name = str(entry.get("name") or "Untitled Folder").strip() or "Untitled Folder"
+        if depth < len(indices) - 1:
+            parent_folders.append((folder_name, entry.get("auth")))
+            current_items = nested
+            continue
+
+        direct, _warnings = parse_auth_config(entry.get("auth"))
+        # Pass the folder itself as nearest parent so resolve_auth reuses the exact
+        # inheritance logic without duplicating precedence rules.
+        resolved = resolve_auth(
+            request_auth=None,
+            parent_folders=[*parent_folders, (folder_name, entry.get("auth"))],
+            collection_auth=document.get("auth"),
+            collection_name=collection_name,
+        )
+        return direct, resolved
+
+    raise LookupError(f"Folder '{folder_id}' was not found in collection.")
+
+
+def get_request_auth_context(
+    document: Mapping[str, Any],
+    request_id: str,
+) -> tuple[AuthConfig | None, ResolvedAuth]:
+    """Return direct and effective authentication for a request ID."""
+    resolved = resolve_request_auth_from_document(document, request_id)
+    indices = _parse_request_id(request_id)
+    items = document.get("item")
+    if not isinstance(items, list):
+        raise LookupError(f"Request '{request_id}' could not be located.")
+
+    current_items: list[Any] = items
+    for depth, idx in enumerate(indices):
+        entry = current_items[idx]
+        if depth < len(indices) - 1:
+            current_items = entry["item"]
+            continue
+        direct, _warnings = parse_auth_config(entry["request"].get("auth"))
+        return direct, resolved
+
+    raise LookupError(f"Request '{request_id}' was not found in collection.")

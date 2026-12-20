@@ -10,6 +10,7 @@ from typing import Any
 from loguru import logger
 import orjson
 
+from src.models.auth_models import AuthConfig, AuthSource, ResolvedAuth
 from src.models.collection_models import (
     CollectionLoadError,
     CollectionMetadata,
@@ -19,8 +20,14 @@ from src.models.collection_models import (
     StoredCollection,
 )
 from src.services.app_paths import get_collections_directory
+from src.services.auth_resolver import (
+    get_collection_auth_context,
+    get_folder_auth_context,
+    get_request_auth_context,
+)
 from src.services.collection_export_service import (
     CollectionExportError,
+    apply_auth_to_document,
     apply_variables_to_document,
     export_collection_bytes,
 )
@@ -368,6 +375,108 @@ class CollectionLibraryService:
         logger.info(
             "Updated {} variable(s) for collection '{}'.",
             len(validated),
+            metadata.name,
+        )
+        return _build_stored_collection(updated_meta, updated_bytes)
+
+    def load_auth_context(
+        self,
+        collection_id: str,
+        scope: AuthSource,
+        target_id: str = "",
+    ) -> tuple[AuthConfig | None, ResolvedAuth]:
+        """Load direct and effective auth for a collection, folder, or request."""
+        entries = self._read_index()
+        if collection_id not in entries:
+            raise CollectionLibraryError(
+                f"Collection '{collection_id}' was not found in the local library."
+            )
+        stored_path = self._collection_file_path(collection_id)
+        try:
+            raw_document = orjson.loads(stored_path.read_bytes())
+        except (OSError, orjson.JSONDecodeError) as error:
+            raise CollectionLibraryError(
+                f"Could not read saved collection: {error}"
+            ) from error
+        if not isinstance(raw_document, dict):
+            raise CollectionLibraryError("Saved collection has an invalid structure.")
+
+        try:
+            if scope == AuthSource.COLLECTION:
+                return get_collection_auth_context(raw_document)
+            if scope == AuthSource.FOLDER:
+                return get_folder_auth_context(raw_document, target_id)
+            if scope == AuthSource.REQUEST:
+                return get_request_auth_context(raw_document, target_id)
+        except (LookupError, ValueError) as error:
+            raise CollectionLibraryError(str(error)) from error
+
+        raise CollectionLibraryError(f"Unsupported authentication scope: '{scope.value}'.")
+
+    def update_auth(
+        self,
+        collection_id: str,
+        scope: AuthSource,
+        auth_config: AuthConfig | None,
+        target_id: str = "",
+    ) -> StoredCollection:
+        """Atomically update authentication on the working collection only.
+
+        Never modifies the immutable ``.original.json`` baseline or external
+        source file, and never logs credential values.
+        """
+        entries = self._read_index()
+        if collection_id not in entries:
+            raise CollectionLibraryError(
+                f"Collection '{collection_id}' was not found in the local library."
+            )
+
+        metadata = _metadata_from_dict(entries[collection_id])
+        stored_path = self._collection_file_path(collection_id)
+        try:
+            raw_document = orjson.loads(stored_path.read_bytes())
+        except (OSError, orjson.JSONDecodeError) as error:
+            raise CollectionLibraryError(
+                f"Could not read saved collection '{metadata.name}': {error}"
+            ) from error
+        if not isinstance(raw_document, dict):
+            raise CollectionLibraryError(
+                f"Saved collection '{metadata.name}' has an invalid structure."
+            )
+
+        try:
+            updated_document = apply_auth_to_document(
+                raw_document,
+                auth_config,
+                scope=scope,
+                target_id=target_id,
+            )
+        except CollectionExportError as error:
+            raise CollectionLibraryError(str(error)) from error
+
+        updated_bytes = orjson.dumps(updated_document, option=orjson.OPT_INDENT_2)
+        new_hash = hashlib.sha256(updated_bytes).hexdigest()
+
+        _atomic_write(stored_path, updated_bytes)
+        updated_meta = CollectionMetadata(
+            collection_id=metadata.collection_id,
+            name=metadata.name,
+            original_filename=metadata.original_filename,
+            source_path=metadata.source_path,
+            schema=metadata.schema,
+            imported_at=metadata.imported_at,
+            content_hash=new_hash,
+            request_count=metadata.request_count,
+            original_content_hash=metadata.original_content_hash or metadata.content_hash,
+        )
+        entries[collection_id] = _metadata_to_dict(updated_meta)
+        self._write_index(entries)
+
+        auth_label = "inherit" if auth_config is None else auth_config.raw_type
+        logger.info(
+            "Updated {} authentication (type='{}') for collection '{}'.",
+            scope.value,
+            auth_label,
             metadata.name,
         )
         return _build_stored_collection(updated_meta, updated_bytes)

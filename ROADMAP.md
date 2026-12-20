@@ -37,15 +37,17 @@
 - ✅ Support for No Auth, Bearer Token, Basic Auth, and API Key (Header / Query Parameter) while preserving unknown/unsupported properties (OAuth excluded)
 - ✅ Secret masking in `to_safe_summary()`, `repr()`, and non-sensitive warnings
 
-#### 2.2.2+ — Editing UI & Overrides (Pending)
-- ⬜ Allow users to view and edit authentication configurations
-- ⬜ Allow users to manually enter, modify, and replace authentication tokens
-- ⬜ Support Bearer tokens, Basic authentication, API keys, and supported Postman authentication configurations
+#### 2.2.2 — Authentication Editing UI
+- ✅ Authentication editor UI for collection root, nested folders, and individual requests
+- ✅ Support for Inherit from parent, No Auth (explicit `noauth`), Bearer Token, Basic Auth, and API Key (Header / Query Parameter)
+- ✅ Live effective-authentication summary showing direct vs. inherited source via `AuthResolver`
+- ✅ Masked credential inputs by default with Show/Hide toggles and `{{VariableName}}` placeholder support
+- ✅ Unsupported authentication preservation banner requiring intentional replacement
+- ✅ Unified unsaved-changes guard across variables, collection auth, folder auth, and request auth
+
+#### 2.2.3+ — Request Editing & Restore Original (Pending)
 - ⬜ Allow editing of request headers, query parameters, URL parameters, and request bodies
-- ⬜ Support collection-level and request-level configuration
 - ⬜ Restore Original functionality using the immutable baseline copy
-- ⬜ Allow users to save approved configuration changes back to their local working collection
-- ⬜ Mask sensitive values in the UI where appropriate and never expose credentials in logs or reports
 
 ### 2.3 — CSV Configuration & Variable Validation
 

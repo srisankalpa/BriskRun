@@ -18,11 +18,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.models.auth_models import AuthConfig, AuthSource, ResolvedAuth
 from src.models.collection_models import (
+    FolderNode,
     KeyValuePair,
     RequestSummary,
     StoredCollection,
 )
+from src.ui.auth_editor_widget import AuthEditorWidget
 from src.ui.collection_variables_panel import CollectionVariablesPanel
 from src.ui.theme import METHOD_COLORS
 from src.utils.secret_masker import is_sensitive_header, mask_secret
@@ -46,12 +49,23 @@ class RequestWorkspaceWidget(QWidget):
         self._stack.addWidget(self._build_empty_state())
         self._stack.addWidget(self._build_request_view())
         self._stack.addWidget(self._collection_panel)
+        self._stack.addWidget(self._build_folder_view())
         self._stack.setCurrentIndex(0)
 
     @property
     def collection_panel(self) -> CollectionVariablesPanel:
         """Expose the contextual collection overview and variables panel."""
         return self._collection_panel
+
+    @property
+    def request_auth_editor(self) -> AuthEditorWidget:
+        """Expose the request-level authentication editor."""
+        return self._request_auth_editor
+
+    @property
+    def folder_auth_editor(self) -> AuthEditorWidget:
+        """Expose the folder-level authentication editor."""
+        return self._folder_auth_editor
 
     def _build_empty_state(self) -> QWidget:
         """Create a quiet welcome view with no permanent empty dashboards."""
@@ -112,15 +126,52 @@ class RequestWorkspaceWidget(QWidget):
         self._tabs = QTabWidget()
         self._params_table = self._create_kv_table()
         self._headers_table = self._create_kv_table()
-        self._auth_tab, self._auth_type_label, self._auth_table = self._build_auth_tab()
+        self._request_auth_editor = AuthEditorWidget(
+            scope=AuthSource.REQUEST,
+            allow_inherit=True,
+            parent=self,
+        )
         self._body_tab, self._body_mode_label, self._body_editor = self._build_body_tab()
 
         self._tabs.addTab(self._params_table, "Params")
         self._tabs.addTab(self._headers_table, "Headers")
-        self._tabs.addTab(self._auth_tab, "Auth")
+        self._tabs.addTab(self._request_auth_editor, "Auth")
         self._tabs.addTab(self._body_tab, "Body")
         layout.addWidget(self._tabs, stretch=1)
 
+        return page
+
+    def _build_folder_view(self) -> QWidget:
+        """Create the lightweight folder authentication view."""
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(20, 18, 20, 16)
+        layout.setSpacing(10)
+
+        self._folder_breadcrumb_label = QLabel("")
+        self._folder_breadcrumb_label.setObjectName("MutedText")
+        layout.addWidget(self._folder_breadcrumb_label)
+
+        self._folder_title_label = QLabel("")
+        title_font = self._folder_title_label.font()
+        title_font.setPointSize(13)
+        title_font.setBold(True)
+        self._folder_title_label.setFont(title_font)
+        layout.addWidget(self._folder_title_label)
+
+        self._folder_desc_label = QLabel("")
+        self._folder_desc_label.setObjectName("MutedText")
+        self._folder_desc_label.setWordWrap(True)
+        layout.addWidget(self._folder_desc_label)
+
+        self._folder_auth_editor = AuthEditorWidget(
+            scope=AuthSource.FOLDER,
+            allow_inherit=True,
+            parent=self,
+        )
+        tabs = QTabWidget()
+        tabs.addTab(self._folder_auth_editor, "Auth")
+        layout.addWidget(tabs, stretch=1)
         return page
 
     def _create_kv_table(self) -> QTableWidget:
@@ -137,37 +188,6 @@ class RequestWorkspaceWidget(QWidget):
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         table.setColumnWidth(0, 190)
         return table
-
-    def _build_auth_tab(self) -> tuple[QWidget, QLabel, QTableWidget]:
-        """Create the read-only Authentication summary tab."""
-        widget = QWidget()
-        layout = QVBoxLayout(widget)
-        layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(10)
-
-        type_label = QLabel("Auth type: inherit")
-        font = type_label.font()
-        font.setBold(True)
-        type_label.setFont(font)
-
-        note_label = QLabel(
-            "Sensitive authentication values are masked in the viewer and logs."
-        )
-        note_label.setObjectName("MutedText")
-
-        table = QTableWidget(0, 2)
-        table.setHorizontalHeaderLabels(["Field", "Value"])
-        table.verticalHeader().setVisible(False)
-        table.setAlternatingRowColors(True)
-        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
-        table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        table.setColumnWidth(0, 190)
-
-        layout.addWidget(type_label)
-        layout.addWidget(note_label)
-        layout.addWidget(table, stretch=1)
-        return widget, type_label, table
 
     def _build_body_tab(self) -> tuple[QWidget, QLabel, QPlainTextEdit]:
         """Create the read-only Body preview tab."""
@@ -195,15 +215,43 @@ class RequestWorkspaceWidget(QWidget):
         """Return the workspace to the calm empty state."""
         self._stack.setCurrentIndex(0)
 
-    def show_collection(self, collection: StoredCollection) -> None:
-        """Display the collection overview and variables editor."""
-        self._collection_panel.show_collection(collection)
+    def show_collection(
+        self,
+        collection: StoredCollection,
+        direct_auth: AuthConfig | None = None,
+        resolved_auth: ResolvedAuth | None = None,
+    ) -> None:
+        """Display the collection overview, variables, and auth editor."""
+        self._collection_panel.show_collection(
+            collection,
+            direct_auth=direct_auth,
+            resolved_auth=resolved_auth,
+        )
         self._stack.setCurrentIndex(2)
+
+    def show_folder(
+        self,
+        folder: FolderNode,
+        collection: StoredCollection | None = None,
+        direct_auth: AuthConfig | None = None,
+        resolved_auth: ResolvedAuth | None = None,
+    ) -> None:
+        """Display folder authentication editing view."""
+        collection_name = collection.metadata.name if collection is not None else "Collection"
+        self._folder_breadcrumb_label.setText(collection_name)
+        self._folder_title_label.setText(folder.name)
+        self._folder_desc_label.setText(folder.description)
+        self._folder_desc_label.setVisible(bool(folder.description))
+        if resolved_auth is not None:
+            self._folder_auth_editor.load_context(direct_auth, resolved_auth)
+        self._stack.setCurrentIndex(3)
 
     def show_request(
         self,
         request: RequestSummary,
         collection: StoredCollection | None = None,
+        direct_auth: AuthConfig | None = None,
+        resolved_auth: ResolvedAuth | None = None,
     ) -> None:
         """Populate the workspace tabs for the selected request."""
         collection_name = collection.metadata.name if collection is not None else "Collection"
@@ -227,11 +275,8 @@ class RequestWorkspaceWidget(QWidget):
             1, f"Headers ({len(request.headers)})" if request.headers else "Headers"
         )
 
-        self._auth_type_label.setText(f"Auth type: {request.auth.auth_type}")
-        self._auth_table.setRowCount(len(request.auth.details))
-        for row_idx, (field_name, field_value) in enumerate(request.auth.details):
-            self._auth_table.setItem(row_idx, 0, QTableWidgetItem(field_name))
-            self._auth_table.setItem(row_idx, 1, QTableWidgetItem(field_value))
+        if resolved_auth is not None:
+            self._request_auth_editor.load_context(direct_auth, resolved_auth)
 
         self._body_mode_label.setText(f"Mode: {request.body_mode}")
         self._body_editor.setPlainText(self._format_body_for_display(request.body_content))

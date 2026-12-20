@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 from typing import Any
 
+from src.models.auth_models import AuthConfig, AuthSource
 from src.models.collection_models import CollectionVariable
 from src.utils.atomic_file import atomic_write_bytes
 
@@ -97,6 +98,82 @@ def apply_variables_to_document(
         serialized_variables.append(_serialize_variable(variable, original_entry))
 
     updated["variable"] = serialized_variables
+    return updated
+
+
+def _parse_item_indices(target_id: str) -> list[int]:
+    """Parse a slash-delimited positional Postman item ID into indices."""
+    stripped = target_id.strip()
+    if not stripped:
+        raise CollectionExportError("Target item ID must not be empty.")
+    try:
+        return [int(part) for part in stripped.split("/")]
+    except ValueError as error:
+        raise CollectionExportError(f"Invalid target item ID: '{target_id}'.") from error
+
+
+def _locate_auth_target(
+    document: dict[str, Any],
+    scope: AuthSource,
+    target_id: str,
+) -> dict[str, Any]:
+    """Return the mutable dict node that owns 'auth' for scope and target_id."""
+    if scope == AuthSource.COLLECTION:
+        return document
+
+    indices = _parse_item_indices(target_id)
+    items = document.get("item")
+    if not isinstance(items, list):
+        raise CollectionExportError(f"Collection has no items for target '{target_id}'.")
+
+    current_items: list[Any] = items
+    for depth, idx in enumerate(indices):
+        if idx < 0 or idx >= len(current_items):
+            raise CollectionExportError(f"Target item '{target_id}' was not found.")
+        entry = current_items[idx]
+        if not isinstance(entry, dict):
+            raise CollectionExportError(f"Target item '{target_id}' is invalid.")
+
+        is_leaf = depth == len(indices) - 1
+        if not is_leaf:
+            nested = entry.get("item")
+            if not isinstance(nested, list):
+                raise CollectionExportError(f"Path '{target_id}' does not traverse a folder.")
+            current_items = nested
+            continue
+
+        if scope == AuthSource.FOLDER:
+            if not isinstance(entry.get("item"), list):
+                raise CollectionExportError(f"Target '{target_id}' is not a folder.")
+            return entry
+
+        if scope == AuthSource.REQUEST:
+            request_data = entry.get("request")
+            if not isinstance(request_data, dict):
+                raise CollectionExportError(f"Target '{target_id}' is not a request.")
+            return request_data
+
+    raise CollectionExportError(f"Unsupported authentication scope: '{scope.value}'.")
+
+
+def apply_auth_to_document(
+    raw_document: dict[str, Any],
+    auth_config: AuthConfig | None,
+    *,
+    scope: AuthSource,
+    target_id: str = "",
+) -> dict[str, Any]:
+    """Return a deep copy of raw_document with only the target 'auth' updated.
+
+    Passing ``auth_config=None`` removes the target's ``auth`` key so Postman
+    inherits authentication from its parent scope.
+    """
+    updated = copy.deepcopy(raw_document)
+    target = _locate_auth_target(updated, scope, target_id)
+    if auth_config is None:
+        target.pop("auth", None)
+    else:
+        target["auth"] = auth_config.to_postman_dict()
     return updated
 
 

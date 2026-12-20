@@ -214,6 +214,7 @@ def _parse_items(
                     description=_extract_description(entry.get("description")),
                     auth=_parse_auth(entry.get("auth")),
                     events=_parse_events(entry.get("event")),
+                    id=item_id,
                 )
             )
             total_count += sub_count
